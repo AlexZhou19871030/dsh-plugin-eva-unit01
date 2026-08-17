@@ -1,0 +1,160 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>EVA-01 SFX Lab</title>
+<style>
+	body{background:#0b0d12;color:#d6d9e0;font:13px/1.5 "Segoe UI",system-ui,sans-serif;margin:0;padding:18px 22px}
+	h1{font-size:15px;letter-spacing:.14em;color:#ffb347;margin:0 0 4px}
+	p{color:#7d8494;margin:4px 0 14px}
+	button{background:#161a24;color:#d6d9e0;border:1px solid #2a3040;border-radius:6px;padding:7px 9px;
+		font:12px/1.2 ui-monospace,Consolas,monospace;cursor:pointer;min-width:104px;text-align:left}
+	button:hover{border-color:#7b5cff;color:#fff}
+	button.ok{border-color:#4ec9a0}button.no{border-color:#c94e6a;color:#c98a97}
+	#grid{display:flex;flex-wrap:wrap;gap:6px;max-width:1080px}
+	#bar{display:flex;gap:8px;align-items:center;margin:0 0 14px;flex-wrap:wrap}
+	#gate{background:#2a1f3d;border-color:#7b5cff;color:#fff;min-width:auto;padding:8px 16px}
+	#log{margin-top:16px;white-space:pre-wrap;font:12px/1.55 ui-monospace,Consolas,monospace;color:#8d94a6;
+		border-top:1px solid #222835;padding-top:10px;max-height:230px;overflow:auto}
+	#meter{width:240px;height:12px;background:#161a24;border:1px solid #2a3040;border-radius:6px;overflow:hidden}
+	#fill{height:100%;width:0;background:linear-gradient(90deg,#4ec9a0,#ffb347,#c94e6a)}
+	.tag{color:#565d70}
+</style>
+</head>
+<body>
+<h1>EVA-01 SFX LAB</h1>
+<p>用插件真实的 <code>playSfx</code> + 真实 AudioContext 播放，不是复刻。按钮变绿 = 已调度，变红 = 被拒（静音/节流）。</p>
+<div id="bar">
+	<button id="gate">① 启用音频（需要一次点击）</button>
+	<button id="all">② 顺序播放全部</button>
+	<button id="mute">静音开关：ON</button>
+	<div id="meter"><div id="fill"></div></div>
+	<span class="tag" id="peak">peak —</span>
+</div>
+<div id="grid"></div>
+<div id="log">loading bundle…</div>
+
+<script>
+/* Minimal stand-ins so the client bundle's factory can run outside the dsh shell:
+   the audio layer needs no react at all, but the factory asks for it. */
+function mkStub() {
+	const f = function () {};
+	return new Proxy(f, {
+		get: (t, k) => (k === Symbol.toPrimitive || k === "toString" ? () => "stub" : mkStub()),
+		apply: () => mkStub(),
+		construct: () => mkStub()
+	});
+}
+let registered = null;
+window.__ModuleLoader__ = { load(mod) { registered = mod; } };
+window.__EVA_LAB_REQUIRE__ = (spec) => mkStub();
+</script>
+<script src="../lib/client.js"></script>
+<script>
+const logEl = document.getElementById("log");
+const lines = [];
+function log(s) {
+	lines.push(s);
+	logEl.textContent = lines.slice(-40).join("\n");
+	logEl.scrollTop = logEl.scrollHeight;
+}
+let mod = null;
+try {
+	if (registered === null) throw new Error("bundle never called window.__ModuleLoader__.load");
+	mod = registered.factory(window.__EVA_LAB_REQUIRE__);
+} catch (error) {
+	log("FACTORY FAILED: " + error.message);
+}
+if (mod !== null && typeof mod.playSfx === "function") {
+	const { playSfx, SFX_KINDS, SFX, THROTTLE, GAIN_CAP, BUS_GAIN } = mod;
+	log("bundle ok — " + SFX_KINDS.length + " kinds, layer cap " + GAIN_CAP + ", bus " + BUS_GAIN);
+	const box = { sound: true, audio: null, last: {} };
+	window.__evaLab = { box: box, mod: mod, results: {} };
+
+	let analyser = null;
+	let peakSeen = 0;
+	const fill = document.getElementById("fill");
+	const peakEl = document.getElementById("peak");
+	/* Insert a meter between the cached bus and the speakers, so the page shows
+	   the level that actually leaves the pet. */
+	function tapBus() {
+		if (analyser !== null || box.bus === undefined || box.audio === null) return;
+		analyser = box.audio.createAnalyser();
+		analyser.fftSize = 1024;
+		box.bus.disconnect();
+		box.bus.connect(analyser);
+		analyser.connect(box.audio.destination);
+		const data = new Float32Array(analyser.fftSize);
+		(function tick() {
+			analyser.getFloatTimeDomainData(data);
+			let p = 0;
+			for (const v of data) p = Math.max(p, Math.abs(v));
+			peakSeen = Math.max(peakSeen, p);
+			fill.style.width = Math.min(100, p * 700).toFixed(1) + "%";
+			peakEl.textContent = "peak " + p.toFixed(4) + " | max " + peakSeen.toFixed(4)
+				+ " (" + (peakSeen > 0 ? (20 * Math.log10(peakSeen)).toFixed(1) : "-inf") + " dBFS)";
+			requestAnimationFrame(tick);
+		})();
+	}
+
+	document.getElementById("gate").onclick = function () {
+		if (box.audio !== null) { log("audio already up: state=" + box.audio.state); return; }
+		const Ctor = window.AudioContext || window.webkitAudioContext;
+		if (Ctor === undefined) { log("no Web Audio in this browser"); return; }
+		box.audio = new Ctor();
+		box.audio.resume();
+		this.textContent = "① 音频已启用 (" + box.audio.sampleRate + " Hz)";
+		this.classList.add("ok");
+		log("AudioContext " + box.audio.state + " @ " + box.audio.sampleRate + " Hz");
+	};
+	document.getElementById("mute").onclick = function () {
+		box.sound = box.sound !== true;
+		this.textContent = "静音开关：" + (box.sound ? "ON" : "OFF");
+		log("box.sound = " + box.sound + (box.sound ? "" : " (每个 kind 都应被拒)"));
+	};
+
+	function fire(kind, btn) {
+		if (box.audio === null) { log("先点 ① 启用音频"); return false; }
+		const played = playSfx(box, kind);
+		tapBus();
+		window.__evaLab.results[kind] = played;
+		if (btn !== undefined) {
+			btn.classList.remove("ok", "no");
+			btn.classList.add(played ? "ok" : "no");
+		}
+		const gap = THROTTLE[kind];
+		log((played ? "▶ " : "✗ ") + kind.padEnd(10)
+			+ " layers=" + String(SFX[kind].length).padEnd(2)
+			+ (gap === undefined ? " throttle=-" : " throttle=" + Math.round(gap * 1000) + "ms")
+			+ (played ? "" : box.sound ? "  (muted or throttled)" : "  (muted)"));
+		return played;
+	}
+
+	const grid = document.getElementById("grid");
+	for (const kind of SFX_KINDS) {
+		const b = document.createElement("button");
+		b.textContent = kind;
+		b.dataset.kind = kind;
+		b.onclick = () => fire(kind, b);
+		grid.appendChild(b);
+	}
+	document.getElementById("all").onclick = async function () {
+		if (box.audio === null) { log("先点 ① 启用音频"); return; }
+		this.disabled = true;
+		let played = 0;
+		for (const kind of SFX_KINDS) {
+			const btn = grid.querySelector('button[data-kind="' + kind + '"]');
+			const end = SFX[kind].reduce((m, L) => Math.max(m, (L[6] || 0) + (L[0] === "t" ? L[3] : L[1])), 0);
+			if (fire(kind, btn)) played += 1;
+			await new Promise((r) => setTimeout(r, Math.round(end * 1000) + 260));
+		}
+		log("sequence done: " + played + "/" + SFX_KINDS.length + " scheduled, max out peak "
+			+ peakSeen.toFixed(4));
+		this.disabled = false;
+	};
+} else if (mod !== null) {
+	log("bundle loaded but exports no playSfx — audio layer moved?");
+}
+</script>
+</body>
+</html>

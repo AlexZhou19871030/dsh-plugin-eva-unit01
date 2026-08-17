@@ -1,0 +1,11 @@
+# dependencies
+node_modules/
+
+# generated audio from tests/render-sfx.mjs (rebuild with: node tests/render-sfx.mjs <dir>)
+*.wav
+.tmp/
+
+# logs and editor noise
+*.log
+.DS_Store
+Thumbs.db
